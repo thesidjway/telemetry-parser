@@ -36,6 +36,7 @@ pub mod RecordType {
     pub const Editor             : u8 = 18;
     pub const TimelapseQuat      : u8 = 24;
     pub const Quaternion         : u8 = 25;
+    pub const AeFlicker          : u8 = 29;
     pub const OnlineQuaternion   : u8 = 51;
     /// The exposures of the file's second, low-resolution stream (inferred from the name; no file has it yet).
     pub const SubStreamExposure  : u8 = 52;
@@ -109,6 +110,19 @@ impl super::Insta360 {
                 use prost::Message;
                 let info = extra_info::ExtraMetadata::decode(data)?;
 
+                self.model = Some(info.camera_type.clone());
+                self.thumbnail_type = info.thumbnail_type;
+                let interval_ms = if info.timelapse_interval_ms != 0 {
+                    info.timelapse_interval_ms
+                } else {
+                    u64::from(info.timelapse_interval) * if info.timelapse_interval_in_millisecond { 1 } else { 1000 }
+                };
+                if interval_ms != 0 {
+                    insert_tag(&mut map, tag!(parsed Default, TagId::Custom("TimelapseIntervalMs".into()), "Configured timelapse interval (ms)", u64, |v| format!("{v} ms"), interval_ms, vec![]), options);
+                }
+                self.gyro_timestamp = info.is_has_gyro_timestamp.then_some(info.gyro_timestamp);
+                self.first_frame_timestamp = Some(info.first_frame_timestamp as f64);
+                self.frame_readout_time = Some(info.rolling_shutter_time);
                 self.is_raw_gyro = info.is_raw_gyro;
                 if let Some(ref gyro_info) = info.gyro_cfg_info {
                     self.gyro_range = Some(gyro_info.gyro_range as f64);
@@ -132,6 +146,13 @@ impl super::Insta360 {
                         extra_info::extra_metadata::CoolingShellAlgoDetectedState::try_from(info.cooling_shell_algo_state).ok(),
                     imu_turn_ypr: None,
                 };
+                // Newer metadata can carry a generation in the repeated offset_info field.
+                // A dedicated active calibration takes precedence when both are present.
+                for entry in &info.offset_info {
+                    if let Some(offset) = super::rig::parse(&entry.offset) {
+                        self.offsets.set(offset);
+                    }
+                }
                 for text in [&info.offset, &info.offset_v2, &info.offset_v3, &info.offset_v6] {
                     if let Some(offset) = super::rig::parse(text) {
                         self.offsets.set(offset);
@@ -171,18 +192,22 @@ impl super::Insta360 {
                         if let Ok(x) = extra_info::parse_offset    (&info.original_offset_v6) { obj["original_offset_v6"] = x; }
                         if let Ok(x) = extra_info::parse_offset    (&info.offset_v8)          { obj["offset_v8"         ] = x; }
                         if let Ok(x) = extra_info::parse_offset    (&info.lens_accessory_offset) { obj["lens_accessory_offset"] = x; }
-
-                        self.gyro_timestamp = if info.is_has_gyro_timestamp { Some(info.gyro_timestamp) } else { None };
-                        self.first_frame_timestamp = Some(info.first_frame_timestamp as f64);
-                        self.frame_readout_time = Some(info.rolling_shutter_time);
                     }
                 }
                 if let Ok(vv) = v {
                     insert_tag(&mut map, tag!(parsed Default, TagId::Metadata, "Extra metadata", Json, |v| serde_json::to_string(v).unwrap(), vv, data), options);
                 }
             },
-            RecordType::Thumbnail => { // video frame in h264
-                insert_tag(&mut map, tag!(parsed Default, File("thumbnail.h264".into()), "Thumbnail", Vec_u8, |v| format!("{} bytes", v.len()), data.to_vec(), vec![]), options);
+            RecordType::Thumbnail => {
+                // YUV records include the camera's image header. Preserve the complete payload.
+                use extra_info::extra_metadata::ThumbnailType;
+                let filename = match ThumbnailType::try_from(self.thumbnail_type) {
+                    Ok(ThumbnailType::Yuv) => "thumbnail.bin",
+                    Ok(ThumbnailType::Jpeg) if data.starts_with(&[0xff, 0xd8]) => "thumbnail.jpg",
+                    Ok(ThumbnailType::Jpeg) => "thumbnail.bin",
+                    _ => "thumbnail.h264",
+                };
+                insert_tag(&mut map, tag!(parsed Default, File(filename.into()), "Thumbnail", Vec_u8, |v| format!("{} bytes", v.len()), data.to_vec(), vec![]), options);
             },
             RecordType::ThumbnailExt => { // video frame in h264
                 insert_tag(&mut map, tag!(parsed Default, File("thumbnail-ext.h264".into()), "ThumbnailExt", Vec_u8, |v| format!("{} bytes", v.len()), data.to_vec(), vec![]), options);
@@ -258,8 +283,9 @@ impl super::Insta360 {
                         self.af_codes.push((timestamp_us, code));
                     }
                 }
-                insert_tag(&mut map, tag!(parsed Exposure,  Data, "Shutter speed", Vec_TimeScalar_f64, |v| format!("{:?}", v), exp, data.to_vec()), options);
-                insert_tag(&mut map, tag!(parsed Autofocus, Data, "AF code",       Vec_TimeScalar_f64, |v| format!("{:?}", v), af,  vec![]), options);
+                let stream = if id == RecordType::Exposure { Data } else { Data2 };
+                insert_tag(&mut map, tag!(parsed Exposure,  stream.clone(), "Shutter speed", Vec_TimeScalar_f64, |v| format!("{:?}", v), exp, data.to_vec()), options);
+                insert_tag(&mut map, tag!(parsed Autofocus, stream, "AF code",       Vec_TimeScalar_f64, |v| format!("{:?}", v), af,  vec![]), options);
             },
             RecordType::SensorTemperature => {
                 insert_tag(&mut map, tag!(Imager, Temperature, "Sensor temperature (°C)", Vec_TimeScalar_f64, |v| format!("{:?}", v), |d| {
@@ -275,7 +301,8 @@ impl super::Insta360 {
                 }, data), options);
             },
             RecordType::Exposure | RecordType::ExposureTimeVin1 => {
-                insert_tag(&mut map, tag!(Exposure, Data, "Shutter speed", Vec_TimeScalar_f64, |v| format!("{:?}", v), |d| {
+                let stream = if id == RecordType::Exposure { Data } else { Data2 };
+                insert_tag(&mut map, tag!(Exposure, stream, "Shutter speed", Vec_TimeScalar_f64, |v| format!("{:?}", v), |d| {
                     let len = d.get_ref().len();
                     let mut exp = Vec::with_capacity(len as usize / (8+8));
                     while d.position() < len as u64 {
@@ -287,7 +314,39 @@ impl super::Insta360 {
                     Ok(exp)
                 }, data), options);
             },
+            RecordType::TimelapseQuat if self.model.as_deref() == Some("Insta360 X6") && format == RecordFormat::Binary => {
+                // Seconds on the camera clock followed by four unit-quaternion components.
+                // Retain camera order; the axis convention is not specified in the file.
+                insert_tag(&mut map, tag!(Default, TagId::Custom("TimelapseQuaternions".into()), "Timelapse quaternions (camera seconds)", Vec_TimeArray4_f64, |v| format!("{:?}", v), |d| {
+                    let mut samples = Vec::with_capacity(d.get_ref().len() / 40);
+                    while d.position() < d.get_ref().len() as u64 {
+                        let t = d.read_f64::<LittleEndian>()?;
+                        let mut v = [0.0; 4];
+                        for component in &mut v { *component = d.read_f64::<LittleEndian>()?; }
+                        samples.push(TimeArray4 { t, v });
+                    }
+                    Ok(samples)
+                }, data), options);
+            },
+            RecordType::AeFlicker if self.model.as_deref() == Some("Insta360 X6") && format == RecordFormat::Binary => {
+                insert_tag(&mut map, tag!(Exposure, TagId::Custom("AeFlicker".into()), "AE flicker code (camera seconds)", Vec_TimeScalar_i64, |v| format!("{:?}", v), |d| {
+                    let mut samples = Vec::with_capacity(d.get_ref().len() / 9);
+                    while d.position() < d.get_ref().len() as u64 {
+                        let t = d.read_u64::<LittleEndian>()? as f64 / 1_000_000.0;
+                        samples.push(TimeScalar { t, v: i64::from(d.read_u8()?) });
+                    }
+                    Ok(samples)
+                }, data), options);
+            },
             RecordType::TimelapseTimestamp => {
+                if self.is_raw_gyro && !data.is_empty() && data.len() % 8 == 0 {
+                    let mut stamps = data.chunks_exact(8).map(|v| u64::from_le_bytes(v.try_into().unwrap()));
+                    let first = stamps.next().unwrap();
+                    if let Some(span) = stamps.try_fold(first, |prev, next| (next >= prev).then_some(next))
+                        .map(|last| last - first) {
+                        insert_tag(&mut map, tag!(parsed Default, TagId::Custom("TimelapseCaptureSpanMs".into()), "First to last captured frame (ms)", f64, |v| format!("{v} ms"), span as f64 / 1000.0, vec![]), options);
+                    }
+                }
                 insert_tag(&mut map, tag!(Default, TagId::Custom("Timestamps".into()), "Timelapse timestamps", Vec_f64, |v| format!("{:?}", v), |d| {
                     let len = d.get_ref().len();
                     let mut ts = Vec::with_capacity(len as usize / 8);

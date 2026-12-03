@@ -12,7 +12,7 @@ use std::sync::{ Arc, atomic::AtomicBool, atomic::Ordering::Relaxed };
 use byteorder::{ ReadBytesExt, LittleEndian };
 use std::collections::BTreeMap;
 
-use crate::{try_block, tag, tags_impl::*};
+use crate::{tag, tags_impl::*};
 use crate::tags_impl::{GroupId::*, TagId::*};
 
 pub const HEADER_SIZE: usize = 32 + 4 + 4 + 32; // padding(32), size(4), version(4), magic(32)
@@ -41,6 +41,7 @@ pub(crate) fn trailer_size(footer: &[u8], file_size: u64) -> Option<u64> {
 pub struct Insta360 {
     pub model: Option<String>,
     pub is_raw_gyro: bool,
+    thumbnail_type: i32,
     pub acc_range: Option<f64>,
     pub gyro_range: Option<f64>,
     pub frame_readout_time: Option<f64>,
@@ -235,16 +236,7 @@ impl Insta360 {
 
     /// The tags of the whole clip, and the samples of its frames' own lens tags, when the lens focuses.
     fn process_map(&mut self, tag_map: &mut GroupedTagMap, options: &crate::InputOptions) -> Vec<SampleInfo> {
-        if let Some(x) = tag_map.get(&GroupId::Default) {
-            self.model = try_block!(String, {
-                (x.get_t(TagId::Metadata) as Option<&serde_json::Value>)?.as_object()?.get("camera_type")?.as_str()?.to_owned()
-            });
-        }
-
-        let has_offset_v3 = crate::try_block!(bool, {
-            (tag_map.get(&GroupId::Default)?.get_t(TagId::Metadata) as Option<&serde_json::Value>)?.as_object()?.get("offset_v3")?.as_array()?.len() >= 20
-        }).unwrap_or_default();
-        log::debug!("Has offset_v3: {has_offset_v3}");
+        let has_offset_v3 = self.offsets.v3.is_some();
         // A body that writes `offset_v6` and no `offset_v3` (the X6) is of the
         // v3 bodies' generation: its readings are turned into lens 0's frame as
         // theirs are, by its one string, and their axes are named in the table
@@ -381,7 +373,9 @@ impl Insta360 {
             update_timestamps(&GroupId::Gyroscope,     &TagId::Data);
             update_timestamps(&GroupId::Accelerometer, &TagId::Data);
             update_timestamps(&GroupId::Exposure,      &TagId::Data);
+            update_timestamps(&GroupId::Exposure,      &TagId::Data2);
             update_timestamps(&GroupId::Autofocus,     &TagId::Data);
+            update_timestamps(&GroupId::Autofocus,     &TagId::Data2);
             update_timestamps(&GroupId::Imager,        &TagId::Temperature);
         }
         frames
